@@ -1,26 +1,279 @@
-# KestrelVPN
-Android VPN client (Kotlin, Jetpack Compose, sing-box core) that pulls a public subscription, benchmarks servers in short ping-first chunks and connects to the best one.
+# Public — Automated Proxy Configuration Collection
 
-## Highlights
-- Instant connect to the cached best server; first run connects as soon as one good server is found.
-- Silent background ranking (skipped when connected, offline or Data Saver is on).
-- Iran-direct routing, per-app split tunneling, favorites, usage stats, quick-settings tile, kill-switch on failover.
-- Authenticated local probe proxy (see SECURITY.md).
-- "Reduce visual effects" mode (automatic on low-RAM devices); fa/en with full RTL.
+[![Collection](https://img.shields.io/badge/pipeline-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)](https://github.com/alirezaseza/Public/actions)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![sing-box](https://img.shields.io/badge/benchmark-sing--box-2563EB)](https://github.com/SagerNet/sing-box)
+[![License](https://img.shields.io/badge/license-see%20LICENSE-lightgrey)](LICENSE)
 
-See `docs/ARCHITECTURE.md` for how the pieces fit together.
+**Public is an automated collection and validation pipeline for public proxy share links.** It reads recent posts from public Telegram channel previews, extracts supported proxy URIs, rejects malformed or duplicate entries, applies reachability checks, optionally benchmarks candidates through sing-box, and publishes the resulting subscription file to this repository.
 
-## Build
-1. `bash scripts/build-libbox.sh` (needs Go; produces `app/libs/libbox.aar`).
-2. Copy `local.properties.example` / `keystore.properties.example` and fill them in.
-3. `./gradlew testDebugUnitTest assembleDebug`.
-4. Set `SubscriptionConfig.DEFAULT_SUBSCRIPTION_URL` to your repo.
+This repository is the **configuration data source** used by clients such as [KestrelVPN](https://github.com/alirezaseza/KestrelVPN). It is not the Android VPN client itself.
 
-## Config repo
-The workflow `.github/workflows/collect-configs.yml` runs every 30 minutes: `scripts/collect_configs.py` reads the Telegram channels in `channels.txt`, keeps links posted in the last 25 hours that the app can run and that answer a quick TCP test, and commits them to `sub/all.txt`. Point `SubscriptionConfig.DEFAULT_SUBSCRIPTION_URL` at the raw URL of that file.
+- **Published subscription:** [`sub/all.txt`](https://raw.githubusercontent.com/alirezaseza/Public/main/sub/all.txt)
+- **Collection workflow:** [`.github/workflows/collect-configs.yml`](.github/workflows/collect-configs.yml)
+- **Telegram source list:** [`channels.txt`](channels.txt)
+- **Actions runs and logs:** [GitHub Actions](https://github.com/alirezaseza/Public/actions)
 
-## Release checklist
-Verify libbox version, test release (minified) build on a real device on Wi-Fi + 2 mobile operators, complete Play's VPN and foreground-service declarations, keep 16 KB page-size compatibility for native libs.
+> **Trust boundary:** every collected endpoint is operated by a third party. A syntactically valid or reachable proxy is not necessarily trustworthy, private, safe, fast, or available for long. Treat public configurations as untrusted infrastructure.
 
-## Status
-Statically reviewed and hardened (68+ unit tests written, CI configured), but **not yet compiled or device-tested in the review environment**. Follow `docs/DEVICE_TEST_CHECKLIST.md` before publishing. See `SECURITY.md` for the threat model and known limits.
+---
+
+## Contents
+
+- [Pipeline architecture](#pipeline-architecture)
+- [What is collected](#what-is-collected)
+- [Validation and benchmark stages](#validation-and-benchmark-stages)
+- [Published artifact](#published-artifact)
+- [Run locally](#run-locally)
+- [Command-line reference](#command-line-reference)
+- [Scheduled automation](#scheduled-automation)
+- [Failure handling and operational guarantees](#failure-handling-and-operational-guarantees)
+- [Repository layout](#repository-layout)
+- [Limitations and security](#limitations-and-security)
+- [Related project](#related-project)
+
+## Pipeline architecture
+
+```mermaid
+flowchart TD
+    A[`channels.txt`] --> B[Public Telegram preview pages]
+    B --> C[Recent-message extraction]
+    C --> D[Proxy URI extraction]
+    D --> E[Syntax and transport validation]
+    E --> F[Canonical deduplication]
+    F --> G[Private-address exclusion]
+    G --> H[TCP reachability filter]
+    H --> I{sing-box available?}
+    I -- Yes --> J[Proxy latency and download benchmark]
+    I -- No --> K[Keep validated candidates; benchmark skipped]
+    J --> L[Sort and write subscription]
+    K --> L
+    L --> M[`sub/all.txt`]
+    M --> N[Commit changed output]
+```
+
+The collector is intentionally staged. Cheap checks reduce the number of candidates that reach the more expensive network tests. The scheduled workflow installs a Linux AMD64 sing-box binary, so its normal automated path includes the sing-box benchmark stage.
+
+### Collection source model
+
+The collector reads Telegram's public web-preview pages (the `t.me/s/<channel>` interface). It does not need a Telegram bot token, a user login, or Telegram API credentials.
+
+The source list is maintained in `channels.txt`. Channel names are normalized and deduplicated before collection. The collector walks recent preview pages until it reaches the configured age boundary, extracts proxy links from message text, and retains links that pass the subsequent validation stages.
+
+## What is collected
+
+The subscription validator accepts these URI schemes:
+
+| Scheme | Protocol |
+|---|---|
+| `vless://` | VLESS |
+| `vmess://` | VMess |
+| `trojan://` | Trojan |
+| `ss://` | Shadowsocks |
+
+The accepted transport names include TCP/raw, WebSocket, gRPC, HTTPUpgrade and HTTP/2 aliases. Malformed authorities, unsupported transports, invalid REALITY parameters and unsupported Shadowsocks plugin links are rejected by the validator or benchmark adapter.
+
+Collection is based on publicly visible channel messages. It does not imply that the channel owner, proxy operator, or configuration has been audited.
+
+## Validation and benchmark stages
+
+### 1. Freshness-aware extraction
+
+Only messages inside the requested age window are considered. The scheduled workflow uses a **25-hour** window. This makes the list a rolling snapshot rather than a permanent archive of every link ever seen.
+
+### 2. URI parsing and canonical deduplication
+
+`scripts/validate_subscription.py`:
+
+- accepts plain-text or base64-encoded subscription input;
+- validates supported URI schemes and required fields;
+- checks transport compatibility and relevant REALITY fields;
+- rejects unsupported Shadowsocks plugin links;
+- removes duplicate configurations using normalized connection identity;
+- can limit the output size and preserve first-seen timestamps with a JSON state file;
+- can emit plain-text or base64 output.
+
+A link that passes this stage is only structurally valid. It has not yet been proven reachable.
+
+### 3. Address and TCP reachability checks
+
+The collector extracts host/port pairs where possible and probes distinct endpoints concurrently. Private, loopback, link-local, reserved, multicast and unspecified IP addresses are excluded from the reachability test and are not treated as public destinations.
+
+The TCP test is a reachability pre-filter, not an end-to-end VPN test. A successful TCP handshake does not prove that the proxy protocol works, that it can reach the wider Internet, or that its throughput is useful.
+
+The collector also uses defensive thresholds around source and probe failures. For example, when a large proportion of configured channels cannot be reached, or the runner appears to have a systemic TCP failure, it avoids interpreting that infrastructure failure as proof that the entire source list is dead.
+
+### 4. sing-box protocol and performance tests
+
+When a sing-box executable is available, `scripts/speedtest.py` creates temporary local SOCKS inbounds and tests supported proxy outbounds through sing-box. It performs latency checks and measures download throughput against configured test endpoints, then filters and sorts candidates by the measured results.
+
+Important implementation details:
+
+- tests are processed in batches rather than starting an unlimited number of native processes;
+- the script supports only the outbound features it can translate into a sing-box configuration;
+- minimum throughput and maximum latency are configurable;
+- the workflow imposes a finite speed-test time budget;
+- temporary test processes and local ports are cleaned up after each batch.
+
+**Benchmark availability is conditional.** When sing-box is not installed or cannot be found, the speed-test helper skips benchmarking and returns the input candidates unchanged. In that case, the resulting file must not be interpreted as a speed-verified list. The GitHub Actions workflow installs sing-box before running the collector, but local runs may not.
+
+## Published artifact
+
+The generated file is:
+
+`sub/all.txt`
+
+Raw subscription URL:
+
+```text
+https://raw.githubusercontent.com/alirezaseza/Public/main/sub/all.txt
+```
+
+The file contains one share URI per line. It is generated output: do not edit it manually, because the next successful collection can replace it. Edit `channels.txt` or the collection scripts to change the pipeline.
+
+## Run locally
+
+### Requirements
+
+- Python 3.10 or newer
+- Network access to Telegram public previews and the proxy test endpoints
+- sing-box on `PATH` (or its location in the `SINGBOX` environment variable) when you want the protocol and speed benchmark stage
+
+Clone the repository and prepare the Python environment:
+
+```bash
+git clone https://github.com/alirezaseza/Public.git
+cd Public
+
+python -m venv .venv
+# Linux / macOS
+source .venv/bin/activate
+# Windows PowerShell:
+# .venv\\Scripts\\Activate.ps1
+
+python -m pip install --upgrade pip
+```
+
+The collection scripts use the Python standard library. No Telegram API credentials are required. Install or provide sing-box separately for the benchmark stage.
+
+Run the complete collection pipeline:
+
+```bash
+python scripts/collect_configs.py \
+  --channels channels.txt \
+  -o sub/all.txt \
+  --max-age 25 \
+  --speed-budget 900
+```
+
+Validate an existing list without running collection:
+
+```bash
+python scripts/validate_subscription.py input.txt -o cleaned.txt
+```
+
+Encode the validated output as base64:
+
+```bash
+python scripts/validate_subscription.py input.txt --base64 -o subscription.b64
+```
+
+For a quick syntax-only run that does not perform the TCP or speed stages:
+
+```bash
+python scripts/collect_configs.py \
+  --channels channels.txt \
+  -o sub/all.txt \
+  --no-ping \
+  --no-speed
+```
+
+The `--no-speed` option disables the sing-box benchmark stage. It does not make the remaining candidates performance-verified.
+
+## Command-line reference
+
+The main entry point is `scripts/collect_configs.py`.
+
+| Option | Default | Description |
+|---|---:|---|
+| `--channels` | `channels.txt` | File containing public Telegram channel names |
+| `-o`, `--output` | `sub/all.txt` | Destination subscription file |
+| `--max-age` | `25` hours | Maximum age of source messages |
+| `--max` | `3000` | Maximum number of retained links |
+| `--no-ping` | disabled | Skip TCP reachability filtering |
+| `--no-speed` | disabled | Skip sing-box latency/download benchmarking |
+| `--min-mbps` | `0.5` | Minimum throughput threshold for benchmark filtering |
+| `--max-ms` | `4000` | Maximum accepted benchmark latency |
+| `--speed-budget` | `2400` seconds | Time budget for the speed-test stage |
+
+The scheduled workflow overrides the speed budget to **900 seconds**. Check `python scripts/collect_configs.py --help` for the exact options supported by the checked-out revision.
+
+## Scheduled automation
+
+The active workflow lives under `.github/workflows/` and runs:
+
+- on a schedule at minute **07** and **37** of every hour;
+- on manual `workflow_dispatch`;
+- on `ubuntu-latest`;
+- with a 30-minute job timeout and a concurrency group to prevent overlapping collection jobs.
+
+The workflow installs the latest stable Linux AMD64 sing-box release, then runs the collector with:
+
+```bash
+python3 scripts/collect_configs.py \
+  --channels channels.txt \
+  -o sub/all.txt \
+  --max-age 25 \
+  --speed-budget 900
+```
+
+Only the generated `sub/` output is committed, and the workflow pushes a new commit only when the generated content changes. It requests repository-content write permission for this publishing step.
+
+To run it manually, open the repository's [Actions page](https://github.com/alirezaseza/Public/actions), select the collection workflow, and choose **Run workflow**.
+
+## Failure handling and operational guarantees
+
+The collector is designed to avoid destructive publishing when upstream or runner failures make a run unreliable:
+
+- a failed channel is retried;
+- if more than half of the configured channels fail, the existing output is preserved;
+- an empty collection does not overwrite the existing subscription;
+- a very high TCP failure ratio is treated as a possible runner/network problem rather than blindly deleting almost every candidate;
+- if speed filtering yields no usable result, the collector retains the validated/reachability-filtered candidate set instead of publishing an empty file;
+- GitHub Actions commits only when the generated output differs from the current file.
+
+These safeguards reduce the chance of a temporary Telegram or runner outage wiping the published list. They do not guarantee that each published proxy will remain online after publication.
+
+## Repository layout
+
+```text
+.
+├── .github/
+│   └── workflows/
+│       └── collect-configs.yml   # Scheduled and manual publisher
+├── channels.txt                  # Public Telegram sources
+├── scripts/
+│   ├── collect_configs.py        # End-to-end collection orchestrator
+│   ├── validate_subscription.py  # URI validation and canonical deduplication
+│   └── speedtest.py              # sing-box-based latency and download tests
+└── sub/
+    └── all.txt                   # Generated subscription artifact
+```
+
+## Limitations and security
+
+- **No trust guarantee:** the project does not operate or audit the proxy servers it collects.
+- **No uptime guarantee:** a proxy can stop working immediately after a successful test.
+- **No anonymity guarantee:** a proxy operator may observe traffic metadata and any content that is not protected by end-to-end encryption.
+- **No cryptographic safety verdict:** reachability and throughput are operational measurements, not security audits.
+- **External services:** the collector contacts public Telegram previews; benchmark traffic is sent through third-party proxy endpoints to the configured probe/download services.
+- **Best-effort transport support:** a URI may be syntactically accepted but still fail in sing-box because of server-side incompatibility, outdated parameters, or unsupported features.
+- **Public data:** subscription links may contain credentials. Do not add private subscription links or personal tokens to `channels.txt`, issues, or commits.
+
+Use HTTPS for websites and services, avoid sending sensitive data through unknown proxies, and prefer a subscription from an operator you trust.
+
+## Related project
+
+- [KestrelVPN](https://github.com/alirezaseza/KestrelVPN) — Android VPN client that can consume the generated subscription.
+- [PulseLink](https://github.com/alirezaseza/PulseLink) — separate self-hosted Telegram proxy collection and delivery system.
+- [Persian-Poetry-Generation](https://github.com/alirezaseza/Persian-Poetry-Generation) — separate Persian poetry language-model project.
