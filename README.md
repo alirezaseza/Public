@@ -60,6 +60,61 @@ The collector reads Telegram's public web-preview pages (the `t.me/s/<channel>` 
 
 The source list is maintained in `channels.txt`. Channel names are normalized and deduplicated before collection. The collector walks recent preview pages until it reaches the configured age boundary, extracts proxy links from message text, and retains links that pass the subsequent validation stages.
 
+## Execution model and algorithmic details
+
+The collector is intentionally **stateless across scheduled runs**. Each invocation reconstructs the candidate set from the configured recent-message window. This makes expiry deterministic: a link disappears from the next output once its source message falls outside the configured freshness window, unless it is reposted.
+
+### Source traversal and failure isolation
+
+Each configured channel is scraped independently through Telegram's public preview HTML. Up to six channels are fetched concurrently; within a channel, the collector follows older preview pages with a bounded page count and a monotonic message-ID check to avoid getting stuck on a repeated page. HTTP failures are retried, with special handling for Telegram rate limiting. A first-page failure marks the channel as unreachable; a later-page failure ends that channel's traversal without treating the whole run as a total outage.
+
+The run is guarded by a source-health threshold: if more than half of configured channels are unreachable, the process exits without replacing the generated artifact. A readable page with no recent supported links is different from an unreachable source; it simply contributes no candidates.
+
+### Canonical identity and duplicate suppression
+
+The validator parses each supported URI into protocol-specific fields and builds a normalized identity tuple. The identity includes connection parameters that materially change the outbound (for example host, port, credentials, transport, path, TLS/REALITY metadata and relevant VMess settings), while normalizing fields that should not create false duplicates. The first occurrence is retained, preserving the collector's newest-first ordering before performance sorting.
+
+This is not a cryptographic identity and does not establish that two endpoints are operated by the same party. It is a deterministic deduplication key for equivalent share-link configurations.
+
+### Reachability prefilter
+
+The TCP stage extracts host/port pairs and probes each distinct pair once, even when many share links refer to the same endpoint. Up to 128 worker threads are used for this inexpensive prefilter. A pair that cannot be parsed is retained for later validation rather than being rejected solely because the prefilter could not extract it.
+
+Literal private, loopback, link-local, reserved, multicast and unspecified addresses are rejected. If more than 95% of extracted endpoints fail, the collector treats that pattern as a likely runner/network incident and relaxes the reachability verdict for public candidates instead of discarding almost the entire list. Private destinations remain excluded.
+
+A TCP success only means that a socket accepted a connection. It is not a proxy handshake, TLS identity check, tunnel test or security assessment.
+
+### sing-box benchmark topology
+
+The speed-test adapter converts supported share links into sing-box outbound objects. It groups up to 100 outbounds into one temporary sing-box process. Each outbound is paired with its own loopback-only mixed inbound on a distinct local port, and routing rules bind each inbound to its corresponding outbound. The benchmark process therefore multiplexes many isolated local test paths without launching one native process per candidate.
+
+For each batch:
+
+1. The adapter starts sing-box and waits for the final local inbound to become reachable.
+2. It measures latency through the local inbound using the configured HTTPS 204 endpoint, with up to 32 concurrent latency workers.
+3. It downloads test payloads only for latency-qualified candidates, with up to eight concurrent throughput workers to limit bandwidth contention.
+4. It retains candidates meeting both the configured latency and minimum-throughput thresholds.
+5. It terminates the batch process and removes its temporary configuration.
+
+If sing-box reports a specific invalid outbound, that candidate is removed and startup is retried. If the error cannot be attributed to one outbound, the batch is bisected recursively to isolate the configuration that prevents startup. This makes one malformed entry less likely to invalidate an entire batch.
+
+The time budget is applied across batches in newest-first input order. When the budget is exhausted, older candidates that were not tested are omitted from the speed-qualified result. If no candidate passes the speed filter at all, the orchestrator treats the empty result as an unreliable measurement and keeps the pre-speed-test candidate set rather than publishing an empty subscription.
+
+### Ordering semantics
+
+The pipeline has two ordering policies:
+
+- Before benchmarking, source messages are ordered newest first; stable processing preserves the order of links within the same message.
+- After successful benchmarking, candidates are sorted by measured download throughput, descending. Python's stable sort preserves the previous newest-first order for equal speeds.
+
+The final output is capped by --max (3,000 by default) after benchmark ordering. The published file is a plain-text list of share URIs, one per line.
+
+### Reproducibility and operational boundaries
+
+The workflow installs the latest sing-box release at run time rather than pinning a fixed version. This keeps the runner current but means identical commits may be benchmarked by different sing-box builds on different days. For reproducible measurements, pin the release tag and verify the downloaded artifact checksum in the workflow.
+
+The pipeline does not persist benchmark history between runs, does not own the endpoints, and does not continuously monitor a proxy after publication. A successful run is a point-in-time measurement from the GitHub-hosted runner's network location.
+
 ## What is collected
 
 The subscription validator accepts these URI schemes:
