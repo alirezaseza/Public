@@ -6,7 +6,7 @@
 
 ### Stateless Proxy-Subscription Collection, Validation & Benchmark Pipeline
 
-**Scrapes public Telegram channel previews, validates and de-duplicates share links, benchmarks them through real sing-box processes, and publishes a speed-ranked subscription — entirely inside GitHub Actions.**
+**Scrapes public Telegram channel previews, validates and de-duplicates share links, benchmarks them through real sing-box processes, and builds a speed-ranked subscription. The pipeline can be run locally; automatic GitHub Actions updates have been discontinued.**
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/runtime%20deps-stdlib%20only-success)
@@ -93,7 +93,7 @@ flowchart TD
 | `scripts/collect_configs.py` | Orchestrator: scraping, extraction, de-dup, TCP prefilter, benchmark invocation, output writing, safety guards. |
 | `scripts/validate_subscription.py` | Protocol-aware validator. `check(link)` returns a *canonical identity tuple* (or a rejection reason). Also usable as a standalone cleaner CLI. |
 | `scripts/speedtest.py` | Converts links to sing-box outbounds, runs them in batched temporary sing-box processes and measures latency + throughput. |
-| `.github/workflows/collect-configs.yml` | The only active workflow: installs sing-box, runs the collector, commits the result. |
+| `.github/workflows/collect-configs.yml` | Former scheduled workflow; removed because GitHub usage limits/budget restrictions prevented continued automatic updates. |
 
 ## Pipeline stages in detail
 
@@ -180,7 +180,7 @@ The collector refuses to publish a worse file than the one already committed:
 | > 95 % TCP failures | Reachability filter ignored; private addresses still removed. |
 | Nothing collected | `nothing collected - leaving the existing file untouched`. |
 
-The workflow commits only when `sub/` actually changed.
+The former workflow committed only when `sub/` actually changed.
 
 ## Automation (GitHub Actions)
 
