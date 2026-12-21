@@ -1,5 +1,7 @@
 <div align="center">
 
+> **Update notice:** The published subscription list is no longer updated automatically. GitHub Actions automation has been removed because GitHub usage limits/budget restrictions prevent reliable scheduled runs. The existing `sub/all.txt` remains available, but its contents may become stale until the pipeline is run manually.
+
 # Public
 
 ### Stateless Proxy-Subscription Collection, Validation & Benchmark Pipeline
@@ -8,9 +10,7 @@
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/runtime%20deps-stdlib%20only-success)
-![GitHub Actions](https://img.shields.io/badge/automation-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)
 ![sing-box](https://img.shields.io/badge/benchmark%20core-sing--box-orange)
-![Schedule](https://img.shields.io/badge/refresh-every%2030%20min-informational)
 
 [Subscription](#published-artifact) · [Architecture](#architecture) · [Algorithms](#pipeline-stages-in-detail) · [Run locally](#running-locally) · [CLI reference](#cli-reference) · [Safety guarantees](#failure-safety-and-publication-guarantees) · [فارسی](#خلاصه-فارسی)
 
@@ -39,7 +39,7 @@
 
 ## Overview
 
-`Public` is a **serverless data pipeline**. A scheduled GitHub Actions job rebuilds a text subscription from scratch on every run:
+`Public` is a **serverless data pipeline**. The former scheduled GitHub Actions automation has been removed; the pipeline can still be run locally to rebuild the text subscription:
 
 ```
 scrape → extract → validate → de-duplicate → TCP prefilter → sing-box latency → sing-box throughput → rank → publish
@@ -50,7 +50,7 @@ Design properties:
 | Property | Behaviour |
 |---|---|
 | **Stateless** | No database, no cache. Every run rebuilds the list from a bounded message-age window (default **25 h**). A link disappears automatically once its source message ages out. |
-| **Serverless** | No bot, no daemon. One workflow, three Python scripts. |
+| **Local execution** | No bot or daemon. The collector can be run manually with the included Python scripts. |
 | **Dependency-free** | The Python code uses the standard library only. The single external requirement is the `sing-box` binary, and only for the benchmark stage. |
 | **Evidence-based ranking** | Links are ordered by *measured* download speed through a real proxy core, not by a TCP handshake. |
 | **Fail-safe** | Several guards prevent an upstream or runner outage from overwriting a good published file with an empty or degraded one. |
@@ -184,18 +184,9 @@ The workflow commits only when `sub/` actually changed.
 
 ## Automation (GitHub Actions)
 
-`.github/workflows/collect-configs.yml`
+**Disabled and removed.** The former workflow ran twice per hour, but it has been deleted because GitHub usage limits/budget restrictions prevent continued automatic updates. The published `sub/all.txt` file is therefore no longer refreshed automatically.
 
-| Setting | Value |
-|---|---|
-| Triggers | `schedule: 7,37 * * * *` (twice per hour) and `workflow_dispatch` |
-| Runner / timeout | `ubuntu-latest`, 30 min |
-| Concurrency | group `collect-configs`, `cancel-in-progress: false` (runs queue, never overlap) |
-| Permissions | `contents: write` |
-| Command | `collect_configs.py --channels channels.txt -o sub/all.txt --max-age 25 --speed-budget 900` |
-| Publish | `git reset --soft origin/main` → `git add sub` → commit (`Update configs (last 25h)`) only if the index differs → `git push origin HEAD:main` |
-
-sing-box is resolved at runtime from the **latest** GitHub release asset matching `linux-amd64.tar.gz` (legacy / musl / glibc variants excluded). This keeps the core current but means two runs may benchmark with different sing-box versions. For reproducible benchmarking, pin a version and verify its checksum.
+To rebuild the list manually, follow [Running locally](#running-locally).
 
 ## Running locally
 
@@ -244,8 +235,6 @@ python scripts/validate_subscription.py input.txt -o cleaned.b64 --base64 --max 
 
 ```text
 Public/
-├── .github/workflows/
-│   └── collect-configs.yml     # the only active workflow
 ├── scripts/
 │   ├── collect_configs.py      # orchestrator (221 lines)
 │   ├── speedtest.py            # sing-box batch benchmark (280 lines)
@@ -291,7 +280,7 @@ No license file is currently included in this repository; until one is added, de
 
 ## خلاصه فارسی
 
-**Public** یک خط‌لولهٔ بدون‌سرور و بدون‌وضعیت (stateless) است که در GitHub Actions اجرا می‌شود و هر ~۳۰ دقیقه یک‌بار:
+**Public** یک خط‌لولهٔ بدون‌وضعیت (stateless) است. به‌دلیل محدودیت مصرف/بودجهٔ GitHub، اجرای خودکار GitHub Actions حذف شده و فهرست `sub/all.txt` دیگر به‌صورت خودکار به‌روزرسانی نمی‌شود. در صورت نیاز می‌توان خط‌لوله را به‌صورت دستی اجرا کرد:
 
 1. پیش‌نمایش عمومی ۴۱ کانال تلگرام (`t.me/s/…`) را می‌خواند (فقط پیام‌های ۲۵ ساعت اخیر)،
 2. لینک‌های `vless / vmess / trojan / ss` را استخراج و با کلید هویتی کانونی اعتبارسنجی و بی‌تکرار می‌کند،
